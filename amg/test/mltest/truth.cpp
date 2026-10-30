@@ -1,11 +1,10 @@
 #include <algorithm> // std::minmax_element
-#include <cmath>     // std::floor, std::pow
+#include <cmath>     // std::floor, std::log2
 #include <memory>    // std::unique_ptr
 #include <mfem.hpp>
 #include <mpi.h>
 #include <numeric>   // std::accumulate
 #include <string>    // std::string
-#include <random>    // std::mt19937
 
 #include "saamge.hpp"
 
@@ -13,13 +12,6 @@ using namespace mfem;
 using namespace saamge;
 
 using std::endl;
-double tau(2*M_PI);
-
-void rhs_func(const Vector &x, Vector &f)
-{
-    f.SetSize(x.Size());
-    f = 0.0;
-}
 
 void print_mises_info(const agg_partitioning_relations_t &agg_part_rels);
 
@@ -235,12 +227,11 @@ int main(int argc, char *argv[])
     for (int i=0; i<times_refine; ++i)
         pmesh.UniformRefinement();
 
-    H1_FECollection fec(order, dim);
+    L2_FECollection fec(order, dim);
     ParFiniteElementSpace fes(&pmesh, &fec, dim, Ordering::byVDIM);
 
-    const int pNV = pmesh.GetNV();
     const int pNE = pmesh.GetNE();
-    const int pND = fes.GetNDofs();
+    const int pND = fes.GetVSize();
     const int gNE = pmesh.GetGlobalNE();
     const int gND = fes.GlobalTrueVSize();
 
@@ -273,34 +264,30 @@ int main(int argc, char *argv[])
     top_bdr = 0;
     top_bdr[2] = 1;
 
-    Array<int> bottom_bdr(ess_bdr.Size());
-    bottom_bdr = 0;
-    bottom_bdr[0] = 1;
-
-    ConstantCoefficient zero(0.0);
-    ConstantCoefficient one_percent(-0.01 * 2200.0);
-    Coefficient *top[dim] = {&zero, &one_percent};
-    Coefficient *bottom[dim] = {&zero, &zero};
+    VectorArrayCoefficient top_coeff(dim);
+    top_coeff.Set(0, new ConstantCoefficient(0.0));
+    top_coeff.Set(1, new ConstantCoefficient(-0.01 * 2200.0));
 
     ParGridFunction x(&fes);
     const int seed = 0;
     x.Randomize(seed);
-    x.ProjectBdrCoefficient(top, top_bdr);
-    x.ProjectBdrCoefficient(bottom, bottom_bdr);
 
-    VectorFunctionCoefficient rhs(dim, rhs_func);
+    const double alpha = -1.0;
+    // const double kappa = (order + 1) * (order + dim);
+    const double kappa = 1e5;
     ParLinearForm b(&fes);
-    b.AddDomainIntegrator(new VectorDomainLFIntegrator(rhs));
+    b.AddBdrFaceIntegrator(
+        new DGElasticityDirichletLFIntegrator(
+            top_coeff, perm, perm, alpha, kappa), top_bdr);
     b.Assemble();
 
-    double q_mu(1.0);
-    double q_lambda(1.0);
     ParBilinearForm a(&fes);
-    a.AddDomainIntegrator(new ElasticityIntegrator(perm, q_lambda, q_mu));
+    a.AddDomainIntegrator(new ElasticityIntegrator(perm, perm));
+    a.AddInteriorFaceIntegrator(
+        new DGElasticityIntegrator(perm, perm, alpha, kappa));
+    a.AddBdrFaceIntegrator(
+        new DGElasticityIntegrator(perm, perm, alpha, kappa), ess_bdr);
     a.Assemble();
-
-    const bool keep_diag = true;
-    a.EliminateEssentialBC(ess_bdr, x, b, keep_diag);
     a.Finalize();
 
     std::unique_ptr<HypreParVector> X(x.GetTrueDofs());
@@ -313,7 +300,7 @@ int main(int argc, char *argv[])
 
     // use the same tolerance for all conjugate gradient runs
     const double rel_tol = 1e-6;
-    const double max_iter = 1000;
+    const double max_iter = 300;
 
     CGSolver pcg(active_comm);
     pcg.SetPreconditioner(amg);
@@ -362,7 +349,7 @@ int main(int argc, char *argv[])
             pmesh, agg_part_rels->partitioning, nparts_arr[0]);
     }
     ElementMatrixProvider *emp(
-        new ElementMatrixStandardGeometric(*agg_part_rels, a.SpMat(), &a));
+        new ElementMatrixLocalGeometric(*agg_part_rels, &a));
     int polynomial_coarse(minimal_coarse ? 0 : -1);
     MultilevelParameters mlp(
         num_levels-1, nparts_arr, first_nu_pro, nu_pro, nu_relax,
@@ -381,12 +368,10 @@ int main(int argc, char *argv[])
 
     // reset the values in X
     x.Randomize(seed);
-    x.ProjectBdrCoefficient(top, top_bdr);
-    x.ProjectBdrCoefficient(bottom, bottom_bdr);
     x.GetTrueDofs(*X);
 
 //////////////////////////////////////////////////////////////////////////////////////////////
-
+/*
     const int iter = tg_run(*A, agg_part_rels, *X, *B, max_iter,
         rel_tol, 0.0, 1.0, level->tg_data, false);
     x.Distribute(*X);
@@ -402,10 +387,8 @@ int main(int argc, char *argv[])
 //////////////////////////////////////////////////////////////////////////////////////////////
 
     x.Randomize(seed);
-    x.ProjectBdrCoefficient(top, top_bdr);
-    x.ProjectBdrCoefficient(bottom, bottom_bdr);
     x.GetTrueDofs(*X);
-
+*/
     Solver *amge = new VCycleSolver(level->tg_data, false); // interactive_mode
     amge->SetOperator(*A);
     pcg.SetPreconditioner(*amge);
