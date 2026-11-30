@@ -535,12 +535,9 @@ smpr_block_data_t *smpr_init_block_data(
     data->block_tdofs.ShiftUpI();
     data->block_tdofs.Finalize();
 
-    SparseMatrix Aoffd;
-    HYPRE_Int *cmap = nullptr;
-    A.GetOffd(Aoffd, cmap);
-
-    Array<int> off_block(num_tdofs);
-    off_block = 1;
+    HypreParVector *Dinv_neg = mbox_build_Dinv_neg_parallel_matrix(
+        const_cast<HypreParMatrix&>(A));
+    const double *dinv_neg_data = Dinv_neg->GetData();
 
     DenseMatrix block_mat;
     for (int i = 0; i < num_blocks; ++i)
@@ -549,40 +546,26 @@ smpr_block_data_t *smpr_init_block_data(
         SA_ASSERT(block_size);
         Array<int> block_tdofs(data->block_tdofs.GetRow(i), block_size);
 
-        for (int j = 0; j < block_size; ++j)
-            off_block[block_tdofs[j]] = 0;
-
         block_mat.SetSize(block_size);
         Alocal.GetSubMatrix(block_tdofs, block_tdofs, block_mat);
 
+        Vector block_diag(block_size);
+        for (int j = 0; j < block_size; ++j)
+            block_diag(j) = sqrt(block_mat(j, j));
+
         for (int j = 0; j < block_size; ++j)
         {
-            const int tdof = block_tdofs[j];
-            double l1_ext = 0.0;
-
-            const int *cols = Alocal.GetRowColumns(tdof);
-            const int ncols = Alocal.RowSize(tdof);
-            const double *vals = Alocal.GetRowEntries(tdof);
-            for (int k = 0; k < ncols; ++k)
-            {
-                if (off_block[cols[k]])
-                    l1_ext += std::abs(vals[k]);
-            }
-
-            const int noffd = Aoffd.RowSize(tdof);
-            const double *offd_vals = Aoffd.GetRowEntries(tdof);
-            for (int k = 0; k < noffd; ++k)
-                l1_ext += std::abs(offd_vals[k]);
-
-            block_mat(j, j) += l1_ext;
+            const double l1_all = -1.0 / dinv_neg_data[block_tdofs[j]];
+            const double sqrt_djj = sqrt(block_mat(j, j));
+            double l1_in = 0.0;
+            for (int k = 0; k < block_size; ++k)
+                l1_in += std::abs(block_mat(j, k)) * sqrt_djj / block_diag(k);
+            block_mat(j, j) += std::max(0.0, l1_all - l1_in);
         }
-
-        for (int j = 0; j < block_size; ++j)
-            off_block[block_tdofs[j]] = 1;
 
         data->block_solvers[i] = new DenseMatrixInverse(block_mat);
     }
-
+    delete Dinv_neg;
     return data;
 }
 
