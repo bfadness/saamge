@@ -521,145 +521,86 @@ smpr_poly_data_t *smpr_copy_poly_data(const smpr_poly_data_t *src)
 smpr_block_data_t *smpr_init_block_data(
     const HypreParMatrix &A,
     const agg_partitioning_relations_t &agg_part_rels,
-    const Mesh &mesh,
     int num_sweeps)
 {
     SA_ASSERT(agg_part_rels.AE_to_dof);
-    SA_ASSERT(agg_part_rels.elem_to_dof);
-    SA_ASSERT(agg_part_rels.elem_to_AE);
 
     SparseMatrix Alocal;
     A.GetDiag(Alocal);
 
     const int num_blocks = agg_part_rels.AE_to_dof->Size();
-    const int num_tdofs = Alocal.Height();
 
     smpr_block_data_t *data = new smpr_block_data_t;
     data->num_blocks = num_blocks;
     data->num_sweeps = num_sweeps;
     data->block_solvers.SetSize(num_blocks);
     data->block_solvers = nullptr;
-    data->inv_sqrt_mult.SetSize(num_tdofs);
-
-    const Table &elem_to_face = (mesh.Dimension() > 2)
-        ? mesh.ElementToFaceTable()
-        : mesh.ElementToEdgeTable();
-
-    Table face_to_elem;
-    Transpose(elem_to_face, face_to_elem);
-
-    // Intermediate storage for the overlapping block dofs
-    std::vector<std::pair<int, int>> flat_pairs;
-
-    // The vector holds duplicates,
-    // so we want to reserve an adequate capacity,
-    // especially in three dimensions
-    flat_pairs.reserve(2 * num_tdofs);
 
     SA_ASSERT(agg_part_rels.Dof_TrueDof != nullptr);
-    SparseMatrix dof_owned_tdof;
-    agg_part_rels.Dof_TrueDof->GetDiag(dof_owned_tdof);
-    SA_ASSERT(dof_owned_tdof.Width() == num_tdofs);
-    SA_ASSERT(agg_part_rels.AE_to_dof->Width() == dof_owned_tdof.Height());
-    SA_ASSERT(agg_part_rels.elem_to_dof->Width() == dof_owned_tdof.Height());
+    hypre_ParCSRMatrix *dof_tdof = *agg_part_rels.Dof_TrueDof;
+    hypre_CSRMatrix *dof_owned_tdof = hypre_ParCSRMatrixDiag(dof_tdof);
+    const HYPRE_Int *row_ptr = hypre_CSRMatrixI(dof_owned_tdof);
+    const HYPRE_Int *cols = hypre_CSRMatrixJ(dof_owned_tdof);
+    const HYPRE_Int num_rows = hypre_CSRMatrixNumRows(dof_owned_tdof);
+    SA_ASSERT(agg_part_rels.AE_to_dof->Width() == num_rows);
 
-    // Helper lambda adds true dofs after getting from local dofs
-    auto append_owned_tdofs = [&](int block, int dof)
-    {
-        const int *owned_tdofs = dof_owned_tdof.GetRowColumns(dof);
-        const int num_owned_tdofs = dof_owned_tdof.RowSize(dof);
-        for (int k = 0; k < num_owned_tdofs; ++k)
-            flat_pairs.emplace_back(block, owned_tdofs[k]);
-    };
-
+    data->block_tdofs.MakeI(num_blocks);
     for (int i = 0; i < num_blocks; ++i)
     {
         const int *dofs = agg_part_rels.AE_to_dof->GetRow(i);
-        const int num_dofs = agg_part_rels.AE_to_dof->RowSize(i);
-        for (int j = 0; j < num_dofs; ++j)
-            append_owned_tdofs(i, dofs[j]);
+        const int ndofs = agg_part_rels.AE_to_dof->RowSize(i);
+        for (int j = 0; j < ndofs; ++j)
+        {
+            const int dof = dofs[j];
+            data->block_tdofs.AddColumnsInRow(i, row_ptr[dof + 1] - row_ptr[dof]);
+        }
     }
-
-    const int num_faces = face_to_elem.Size();
-    for (int face_index = 0; face_index < num_faces; ++face_index)
-    {
-        if (face_to_elem.RowSize(face_index) < 2)
-            continue;
-
-        const int *elems = face_to_elem.GetRow(face_index);
-        const int elem1_index = elems[0];
-        const int elem2_index = elems[1];
-
-        const int block1 = agg_part_rels.elem_to_AE->GetRow(elem1_index)[0];
-        const int block2 = agg_part_rels.elem_to_AE->GetRow(elem2_index)[0];
-
-        if (block1 == block2)
-            continue;
-
-        // Add the overlapping tdofs to each block
-        const int *elem2_dofs = agg_part_rels.elem_to_dof->GetRow(elem2_index);
-        const int num_elem2_dofs = agg_part_rels.elem_to_dof->RowSize(elem2_index);
-        for (int j = 0; j < num_elem2_dofs; ++j)
-            append_owned_tdofs(block1, elem2_dofs[j]);
-
-        const int *elem1_dofs = agg_part_rels.elem_to_dof->GetRow(elem1_index);
-        const int num_elem1_dofs = agg_part_rels.elem_to_dof->RowSize(elem1_index);
-        for (int j = 0; j < num_elem1_dofs; ++j)
-            append_owned_tdofs(block2, elem1_dofs[j]);
-    }
-
-    // We need to sort the dofs so that std::unique
-    // can push duplicates to the end in a single pass
-    std::sort(flat_pairs.begin(), flat_pairs.end());
-    flat_pairs.erase(std::unique(flat_pairs.begin(), flat_pairs.end()), flat_pairs.end());
-
-    // The multiplicity of a DoF is the
-    // number of blocks to which it belongs
-    Array<int> mult_arr(num_tdofs);
-    mult_arr = 0;
-
-    const size_t total_unique = flat_pairs.size();
-    int *block_ptr = new int[num_blocks + 1](); // Parentheses zero initialize
-    int *block_tdof_map = new int[total_unique];
-
-    for (size_t i = 0; i < total_unique; ++i)
-    {
-        const int block = flat_pairs[i].first;
-        const int tdof = flat_pairs[i].second;
-        block_ptr[block + 1] += 1;
-        block_tdof_map[i] = tdof;
-        mult_arr[tdof] += 1;
-    }
-
+    data->block_tdofs.MakeJ();
     for (int i = 0; i < num_blocks; ++i)
-        block_ptr[i + 1] += block_ptr[i];
-    data->block_tdofs.SetIJ(block_ptr, block_tdof_map, num_blocks);
-
-    int local_max_mult = 1;
-    data->inv_sqrt_mult = 1.0;
-    for (int i = 0; i < num_tdofs; ++i)
     {
-        const int mult = mult_arr[i];
-        if (mult > local_max_mult)
-            local_max_mult = mult;
-        if (mult > 1)
-            data->inv_sqrt_mult(i) = 1.0 / sqrt((double)mult);
+        const int *dofs = agg_part_rels.AE_to_dof->GetRow(i);
+        const int ndofs = agg_part_rels.AE_to_dof->RowSize(i);
+        for (int j = 0; j < ndofs; ++j)
+        {
+            const int dof = dofs[j];
+            for (HYPRE_Int k = row_ptr[dof]; k < row_ptr[dof + 1]; ++k)
+                data->block_tdofs.AddConnection(i, cols[k]);
+        }
     }
+    data->block_tdofs.ShiftUpI();
+    data->block_tdofs.Finalize();
 
-    int global_max_mult = 1;
-    MPI_Allreduce(&local_max_mult, &global_max_mult, 1, MPI_INT, MPI_MAX, A.GetComm());
-    data->scale = 1.0 / static_cast<double>(global_max_mult);
+    HypreParVector *Dinv_neg = mbox_build_Dinv_neg_parallel_matrix(
+        const_cast<HypreParMatrix&>(A));
+    const double *dinv_neg_data = Dinv_neg->GetData();
 
     DenseMatrix block_mat;
     for (int i = 0; i < num_blocks; ++i)
     {
-        Array<int> block_tdofs(data->block_tdofs.GetRow(i), data->block_tdofs.RowSize(i));
-        SA_ASSERT(block_tdofs.Size());
-        block_mat.SetSize(block_tdofs.Size());
+        const int block_size = data->block_tdofs.RowSize(i);
+        SA_ASSERT(block_size);
+        Array<int> block_tdofs(data->block_tdofs.GetRow(i), block_size);
+
+        block_mat.SetSize(block_size);
         Alocal.GetSubMatrix(block_tdofs, block_tdofs, block_mat);
+
+        Vector block_diag(block_size);
+        for (int j = 0; j < block_size; ++j)
+            block_diag(j) = sqrt(block_mat(j, j));
+
+        for (int j = 0; j < block_size; ++j)
+        {
+            const double l1_all = -1.0 / dinv_neg_data[block_tdofs[j]];
+            const double sqrt_djj = block_diag(j);
+            double l1_in = 0.0;
+            for (int k = 0; k < block_size; ++k)
+                l1_in += std::abs(block_mat(j, k)) * sqrt_djj / block_diag(k);
+            block_mat(j, j) += std::max(0.0, l1_all - l1_in);
+        }
+
         data->block_solvers[i] = new DenseMatrixInverse(block_mat);
     }
-
+    delete Dinv_neg;
     return data;
 }
 
@@ -670,28 +611,22 @@ void smpr_block_apply(
 {
     SA_ASSERT(data);
     const smpr_block_data_t *block_data = static_cast<const smpr_block_data_t *>(data);
-
-    SA_ASSERT(block_data->inv_sqrt_mult.Size() == res.Size());
     SA_ASSERT(res.Size() == dx.Size());
-
-    Vector weighted_res(res);
-    mbox_entry_mult_vector(weighted_res, block_data->inv_sqrt_mult);
 
     dx = 0.0;
     Vector block_res;
     Vector block_dx;
 
-    Array<int> block_tdofs;
     for (int i = 0; i < block_data->num_blocks; ++i)
     {
-        block_data->block_tdofs.GetRow(i, block_tdofs);
-        weighted_res.GetSubVector(block_tdofs, block_res);
+        const int block_size = block_data->block_tdofs.RowSize(i);
+        Array<int> block_tdofs(
+            const_cast<int *>(block_data->block_tdofs.GetRow(i)), block_size);
+
+        res.GetSubVector(block_tdofs, block_res);
         block_data->block_solvers[i]->Mult(block_res, block_dx);
         dx.AddElementVector(block_tdofs, block_dx);
     }
-
-    mbox_entry_mult_vector(dx, block_data->inv_sqrt_mult);
-    dx *= block_data->scale;
 }
 
 void smpr_free_block_data(void *data)
@@ -711,9 +646,7 @@ smpr_block_data_t *smpr_copy_block_data(const smpr_block_data_t *src)
     smpr_block_data_t *dst = new smpr_block_data_t;
     dst->num_blocks = src->num_blocks;
     dst->num_sweeps = src->num_sweeps;
-    dst->scale = src->scale;
     dst->block_tdofs = src->block_tdofs;
-    dst->inv_sqrt_mult = src->inv_sqrt_mult;
     dst->block_solvers.SetSize(src->num_blocks);
     for (int i = 0; i < src->num_blocks; ++i)
     {
