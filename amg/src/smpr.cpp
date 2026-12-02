@@ -249,12 +249,12 @@ void smpr_sym_poly(HypreParMatrix& A, const Vector& b, Vector& x, void *data)
         y = x;
 
     smpr_compute_poly(A, b, x, poly_data->degree, poly_data->roots,
-                      poly_data->Dinv_neg);
+                      poly_data->prec);
 
     if (poly_data->roots2)
     {
         smpr_compute_poly(A, b, y, poly_data->degree2, poly_data->roots2,
-                          poly_data->Dinv_neg);
+                          poly_data->prec);
         x *= poly_data->weightfirst;
         y *= 1. - poly_data->weightfirst;
         x += y;
@@ -383,9 +383,12 @@ HypreParVector *smpr_update_Dinv_neg(HypreParMatrix& A,
                                      smpr_poly_data_t *poly_data)
 {
     SA_ASSERT(poly_data);
+    const bool using_diag_prec = (poly_data->prec.data == poly_data->Dinv_neg);
     delete poly_data->Dinv_neg;
 
     poly_data->Dinv_neg = mbox_build_Dinv_neg_parallel_matrix(A);
+    if (using_diag_prec)
+        poly_data->prec = smpr_init_diag_prec(poly_data->Dinv_neg);
     return poly_data->Dinv_neg;
 }
 
@@ -455,10 +458,36 @@ smpr_poly_data_t *smpr_init_poly_data(HypreParMatrix& A, int nu, double param)
     return poly_data;
 }
 
+smpr_prec_t smpr_copy_prec(const smpr_prec_t *src)
+{
+    SA_ASSERT(src);
+    smpr_prec_t dst = *src;
+    if (src->data && src->copy_data)
+        dst.data = src->copy_data(src->data);
+    return dst;
+}
+
+void smpr_free_prec(smpr_prec_t *prec)
+{
+    if (!prec)
+        return;
+    if (prec->data && prec->free_data)
+        prec->free_data(prec->data);
+    memset(prec, 0, sizeof(*prec));
+}
+
+void smpr_set_poly_prec(smpr_poly_data_t *poly_data, smpr_prec_t prec)
+{
+    SA_ASSERT(poly_data);
+    smpr_free_prec(&poly_data->prec);
+    poly_data->prec = prec;
+}
+
 void smpr_free_poly_data(smpr_poly_data_t *data)
 {
     if (!data) return;
     delete [] data->roots;
+    smpr_free_prec(&data->prec);
     delete data->Dinv_neg;
     delete [] data->roots2;
     delete data;
@@ -472,6 +501,10 @@ smpr_poly_data_t *smpr_copy_poly_data(const smpr_poly_data_t *src)
     dst->degree = src->degree;
     dst->roots = helpers_copy_dbl_arr(src->roots, src->degree);
     dst->Dinv_neg = mbox_clone_parallel_vector(src->Dinv_neg);
+    if (src->prec.data == src->Dinv_neg)
+        dst->prec = smpr_init_diag_prec(dst->Dinv_neg);
+    else
+        dst->prec = smpr_copy_prec(&src->prec);
     dst->weightfirst = src->weightfirst;
     dst->degree2 = src->degree2;
     dst->roots2 = helpers_copy_dbl_arr(src->roots2, src->degree2);
@@ -582,8 +615,8 @@ smpr_block_data_t *smpr_init_block_data(
 
     // The multiplicity of a DoF is the
     // number of blocks to which it belongs
-    Array<int> mult(num_tdofs);
-    mult = 0;
+    Array<int> mult_arr(num_tdofs);
+    mult_arr = 0;
 
     const size_t total_unique = flat_pairs.size();
     int *block_ptr = new int[num_blocks + 1](); // Parentheses zero initialize
@@ -595,19 +628,27 @@ smpr_block_data_t *smpr_init_block_data(
         const int tdof = flat_pairs[i].second;
         block_ptr[block + 1] += 1;
         block_tdof_map[i] = tdof;
-        mult[tdof] += 1;
+        mult_arr[tdof] += 1;
     }
 
     for (int i = 0; i < num_blocks; ++i)
         block_ptr[i + 1] += block_ptr[i];
     data->block_tdofs.SetIJ(block_ptr, block_tdof_map, num_blocks);
 
+    int local_max_mult = 1;
     data->inv_sqrt_mult = 1.0;
     for (int i = 0; i < num_tdofs; ++i)
     {
-        if (mult[i] > 1)
-            data->inv_sqrt_mult(i) = 1.0 / sqrt((double)mult[i]);
+        const int mult = mult_arr[i];
+        if (mult > local_max_mult)
+            local_max_mult = mult;
+        if (mult > 1)
+            data->inv_sqrt_mult(i) = 1.0 / sqrt((double)mult);
     }
+
+    int global_max_mult = 1;
+    MPI_Allreduce(&local_max_mult, &global_max_mult, 1, MPI_INT, MPI_MAX, A.GetComm());
+    data->scale = 1.0 / static_cast<double>(global_max_mult);
 
     DenseMatrix block_mat;
     for (int i = 0; i < num_blocks; ++i)
@@ -620,6 +661,37 @@ smpr_block_data_t *smpr_init_block_data(
     }
 
     return data;
+}
+
+void smpr_block_apply(
+    const void *data,
+    const Vector &res,
+    Vector &dx)
+{
+    SA_ASSERT(data);
+    const smpr_block_data_t *block_data = static_cast<const smpr_block_data_t *>(data);
+
+    SA_ASSERT(block_data->inv_sqrt_mult.Size() == res.Size());
+    SA_ASSERT(res.Size() == dx.Size());
+
+    Vector weighted_res(res);
+    mbox_entry_mult_vector(weighted_res, block_data->inv_sqrt_mult);
+
+    dx = 0.0;
+    Vector block_res;
+    Vector block_dx;
+
+    Array<int> block_tdofs;
+    for (int i = 0; i < block_data->num_blocks; ++i)
+    {
+        block_data->block_tdofs.GetRow(i, block_tdofs);
+        weighted_res.GetSubVector(block_tdofs, block_res);
+        block_data->block_solvers[i]->Mult(block_res, block_dx);
+        dx.AddElementVector(block_tdofs, block_dx);
+    }
+
+    mbox_entry_mult_vector(dx, block_data->inv_sqrt_mult);
+    dx *= block_data->scale;
 }
 
 void smpr_free_block_data(void *data)
@@ -639,6 +711,7 @@ smpr_block_data_t *smpr_copy_block_data(const smpr_block_data_t *src)
     smpr_block_data_t *dst = new smpr_block_data_t;
     dst->num_blocks = src->num_blocks;
     dst->num_sweeps = src->num_sweeps;
+    dst->scale = src->scale;
     dst->block_tdofs = src->block_tdofs;
     dst->inv_sqrt_mult = src->inv_sqrt_mult;
     dst->block_solvers.SetSize(src->num_blocks);
@@ -650,6 +723,34 @@ smpr_block_data_t *smpr_copy_block_data(const smpr_block_data_t *src)
     }
 
     return dst;
+}
+
+static void smpr_Dinv_apply(
+    const void *data,
+    const Vector &res,
+    Vector &dx)
+{
+    SA_ASSERT(data);
+    const HypreParVector *Dinv_neg = static_cast<const HypreParVector *>(data);
+    SA_ASSERT(Dinv_neg->Size() == res.Size());
+    SA_ASSERT(res.Size() == dx.Size());
+
+    dx = res;
+    mbox_entry_mult_vector(dx, *Dinv_neg);
+    // mult(*Dinv_neg, res, dx);
+    dx *= -1.0;
+}
+
+smpr_prec_t smpr_init_diag_prec(const HypreParVector *Dinv_neg)
+{
+    smpr_prec_t prec;
+    prec.data = const_cast<HypreParVector *>(Dinv_neg);
+    prec.apply = smpr_Dinv_apply;
+
+    // Owned by poly_data->Dinv_neg
+    prec.copy_data = NULL;
+    prec.free_data = NULL;
+    return prec;
 }
 
 } // namespace saamge
