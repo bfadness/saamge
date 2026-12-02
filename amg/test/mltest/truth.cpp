@@ -291,6 +291,10 @@ int main(int argc, char *argv[])
     args.AddOption(&adapt, "-ad", "--adapt",
                    "-nad", "--no-adapt",
                    "Perturbs the matrix and reuses the spaces.");
+    bool block = false;
+    args.AddOption(&block, "-bp", "--block-prec",
+                   "-nbp", "--no-block-prec",
+                   "Use the block preconditioner inside of the polynomial smoother.");
 
     args.Parse();
     if (!args.Good())
@@ -487,6 +491,11 @@ int main(int argc, char *argv[])
     // argument 0 means fine level
     levels_level_t *level = levels_list_get_level(ml_data->levels_list, 0);
 
+    smpr_block_data_t *block_data = smpr_init_block_data(*A, *agg_part_rels, pmesh);
+    smpr_prec_t block_prec = {block_data, smpr_block_apply, NULL, NULL};
+    if (block)
+        smpr_set_poly_prec(level->tg_data->poly_data, block_prec);
+
     // reset the values in X
     x.Randomize(seed);
     x.ProjectBdrCoefficient(bdr_coeff, ess_bdr);
@@ -535,6 +544,7 @@ int main(int argc, char *argv[])
 
     delete amge;
     ml_free_data(ml_data);
+    smpr_free_block_data(block_data);
     agg_free_partitioning(agg_part_rels);
     delete []nparts_arr;
 
