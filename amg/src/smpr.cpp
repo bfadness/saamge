@@ -527,7 +527,7 @@ smpr_block_data_t *smpr_init_block_data(
 
     SparseMatrix Alocal;
     A.GetDiag(Alocal);
-
+    const int num_tdofs = Alocal.Height();
     const int num_blocks = agg_part_rels.AE_to_dof->Size();
 
     smpr_block_data_t *data = new smpr_block_data_t;
@@ -544,18 +544,13 @@ smpr_block_data_t *smpr_init_block_data(
     const HYPRE_Int num_rows = hypre_CSRMatrixNumRows(dof_owned_tdof);
     SA_ASSERT(agg_part_rels.AE_to_dof->Width() == num_rows);
 
-    data->block_tdofs.MakeI(num_blocks);
-    for (int i = 0; i < num_blocks; ++i)
-    {
-        const int *dofs = agg_part_rels.AE_to_dof->GetRow(i);
-        const int ndofs = agg_part_rels.AE_to_dof->RowSize(i);
-        for (int j = 0; j < ndofs; ++j)
-        {
-            const int dof = dofs[j];
-            data->block_tdofs.AddColumnsInRow(i, row_ptr[dof + 1] - row_ptr[dof]);
-        }
-    }
-    data->block_tdofs.MakeJ();
+    // Assign ownership to agglomerate interface tdofs
+    // Prevent empty blocks with block counts
+    Array<int> tdof_owner_marker(num_tdofs);
+    tdof_owner_marker = -1;
+    Array<int> block_counts(num_blocks);
+    block_counts = 0;
+
     for (int i = 0; i < num_blocks; ++i)
     {
         const int *dofs = agg_part_rels.AE_to_dof->GetRow(i);
@@ -564,8 +559,32 @@ smpr_block_data_t *smpr_init_block_data(
         {
             const int dof = dofs[j];
             for (HYPRE_Int k = row_ptr[dof]; k < row_ptr[dof + 1]; ++k)
-                data->block_tdofs.AddConnection(i, cols[k]);
+            {
+                const int tdof = cols[k];
+                const int prev = tdof_owner_marker[tdof];
+                if (prev == -1 || block_counts[i] < block_counts[prev])
+                {
+                    if (prev != -1)
+                        block_counts[prev]--;
+                    tdof_owner_marker[tdof] = i;
+                    block_counts[i]++;
+                }
+            }
         }
+    }
+
+    data->block_tdofs.MakeI(num_blocks);
+    for (int tdof = 0; tdof < num_tdofs; ++tdof)
+    {
+        if (tdof_owner_marker[tdof] != -1)
+            data->block_tdofs.AddColumnsInRow(tdof_owner_marker[tdof], 1);
+    }
+
+    data->block_tdofs.MakeJ();
+    for (int tdof = 0; tdof < num_tdofs; ++tdof)
+    {
+        if (tdof_owner_marker[tdof] != -1)
+            data->block_tdofs.AddConnection(tdof_owner_marker[tdof], tdof);
     }
     data->block_tdofs.ShiftUpI();
     data->block_tdofs.Finalize();
@@ -578,7 +597,8 @@ smpr_block_data_t *smpr_init_block_data(
     for (int i = 0; i < num_blocks; ++i)
     {
         const int block_size = data->block_tdofs.RowSize(i);
-        SA_ASSERT(block_size);
+        if (block_size == 0)
+            continue;
         Array<int> block_tdofs(data->block_tdofs.GetRow(i), block_size);
 
         block_mat.SetSize(block_size);
@@ -620,6 +640,8 @@ void smpr_block_apply(
     for (int i = 0; i < block_data->num_blocks; ++i)
     {
         const int block_size = block_data->block_tdofs.RowSize(i);
+        if (block_size == 0)
+            continue;
         Array<int> block_tdofs(
             const_cast<int *>(block_data->block_tdofs.GetRow(i)), block_size);
 
