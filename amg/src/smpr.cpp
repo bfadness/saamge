@@ -388,7 +388,7 @@ HypreParVector *smpr_update_Dinv_neg(HypreParMatrix& A,
 
     poly_data->Dinv_neg = mbox_build_Dinv_neg_parallel_matrix(A);
     if (using_diag_prec)
-        poly_data->prec = smpr_init_diag_prec(poly_data->Dinv_neg);
+        poly_data->prec = smpr_init_Dinv_prec(poly_data->Dinv_neg);
     return poly_data->Dinv_neg;
 }
 
@@ -502,7 +502,7 @@ smpr_poly_data_t *smpr_copy_poly_data(const smpr_poly_data_t *src)
     dst->roots = helpers_copy_dbl_arr(src->roots, src->degree);
     dst->Dinv_neg = mbox_clone_parallel_vector(src->Dinv_neg);
     if (src->prec.data == src->Dinv_neg)
-        dst->prec = smpr_init_diag_prec(dst->Dinv_neg);
+        dst->prec = smpr_init_Dinv_prec(dst->Dinv_neg);
     else
         dst->prec = smpr_copy_prec(&src->prec);
     dst->weightfirst = src->weightfirst;
@@ -692,11 +692,10 @@ static void smpr_Dinv_apply(
 
     dx = res;
     mbox_entry_mult_vector(dx, *Dinv_neg);
-    // mult(*Dinv_neg, res, dx);
     dx *= -1.0;
 }
 
-smpr_prec_t smpr_init_diag_prec(const HypreParVector *Dinv_neg)
+smpr_prec_t smpr_init_Dinv_prec(const HypreParVector *Dinv_neg)
 {
     smpr_prec_t prec;
     prec.data = const_cast<HypreParVector *>(Dinv_neg);
