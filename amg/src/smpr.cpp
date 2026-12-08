@@ -707,4 +707,15 @@ smpr_prec_t smpr_init_Dinv_prec(const HypreParVector *Dinv_neg)
     return prec;
 }
 
+smpr_prec_t smpr_init_block_prec(smpr_block_data_t *block_data)
+{
+    SA_ASSERT(block_data);
+    smpr_prec_t prec;
+    prec.data = block_data;
+    prec.apply = smpr_block_apply;
+    prec.copy_data = nullptr;
+    prec.free_data = nullptr;
+    return prec;
+}
+
 } // namespace saamge

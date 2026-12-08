@@ -491,10 +491,13 @@ int main(int argc, char *argv[])
     // argument 0 means fine level
     levels_level_t *level = levels_list_get_level(ml_data->levels_list, 0);
 
-    smpr_block_data_t *block_data = smpr_init_block_data(*A, *agg_part_rels);
-    smpr_prec_t block_prec = {block_data, smpr_block_apply, NULL, NULL};
+    smpr_block_data_t *block_data = nullptr;
     if (block)
+    {
+        block_data = smpr_init_block_data(*A, *agg_part_rels);
+        smpr_prec_t block_prec = smpr_init_block_prec(block_data);
         smpr_set_poly_prec(level->tg_data->poly_data, block_prec);
+    }
 
     // reset the values in X
     x.Randomize(seed);

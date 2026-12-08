@@ -342,6 +342,7 @@ void smpr_free_block_data(void *data);
 smpr_block_data_t *smpr_copy_block_data(const smpr_block_data_t *src);
 
 smpr_prec_t smpr_init_Dinv_prec(const mfem::HypreParVector *Dinv_neg);
+smpr_prec_t smpr_init_block_prec(smpr_block_data_t *block_data);
 void smpr_set_poly_prec(smpr_poly_data_t *poly_data, smpr_prec_t prec);
 
 void smpr_free_prec(smpr_prec_t *prec);
