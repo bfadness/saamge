@@ -38,6 +38,7 @@
 #include <utility>          // std::pair
 #include <vector>
 
+#include "aggregates.hpp"
 #include "common.hpp"
 #include "helpers.hpp"
 #include "mbox.hpp"
@@ -624,7 +625,130 @@ smpr_block_data_t *smpr_init_block_data(
     return data;
 }
 
-void smpr_block_apply(
+static void smpr_block_make_sparse(
+    const smpr_block_data_t *block_data,
+    const hypre_CSRMatrix *in_csr,
+    SparseMatrix &out_sp)
+{
+    if (in_csr->num_cols == 0)
+        return;
+
+    SparseMatrix in_sp(in_csr->i, in_csr->j, in_csr->data,
+                       in_csr->num_rows, in_csr->num_cols,
+                       false, false, true);
+
+    DenseMatrix in_dense, out_dense;
+    Array<int> active_cols;
+    Array<int> csr_to_dense_col(in_csr->num_cols);
+    csr_to_dense_col = -1;
+
+    for (int i = 0; i < block_data->num_blocks; ++i)
+    {
+        const int block_size = block_data->block_tdofs.RowSize(i);
+        if (block_size == 0)
+            continue;
+
+        const int *block_tdofs = block_data->block_tdofs.GetRow(i);
+        const DenseMatrixInverse &block_inv = *block_data->block_solvers[i];
+
+        active_cols.SetSize(0);
+        for (int j = 0; j < block_size; ++j)
+        {
+            const int tdof = block_tdofs[j];
+            const int row_nnz = in_sp.RowSize(tdof);
+            const int *row_cols = in_sp.GetRowColumns(tdof);
+            for (int k = 0; k < row_nnz; ++k)
+                active_cols.Append(row_cols[k]);
+        }
+        active_cols.Sort();
+        active_cols.Unique();
+
+        const int num_cols = active_cols.Size();
+        if (num_cols == 0)
+            continue;
+
+        for (int k = 0; k < num_cols; ++k)
+            csr_to_dense_col[active_cols[k]] = k;
+
+        in_dense.SetSize(block_size, num_cols);
+        in_dense = 0.0;
+        for (int j = 0; j < block_size; ++j)
+        {
+            const int tdof = block_tdofs[j];
+            const int row_nnz = in_sp.RowSize(tdof);
+            const int *row_cols = in_sp.GetRowColumns(tdof);
+            const double *row_vals = in_sp.GetRowEntries(tdof);
+            for (int k = 0; k < row_nnz; ++k)
+            {
+                const int dense_col = csr_to_dense_col[row_cols[k]];
+                in_dense(j, dense_col) = row_vals[k];
+            }
+        }
+
+        out_dense.SetSize(block_size, num_cols);
+        block_inv.Mult(in_dense, out_dense);
+
+        for (int j = 0; j < block_size; ++j)
+        {
+            const int tdof = block_tdofs[j];
+            for (int k = 0; k < num_cols; ++k)
+            {
+                const double val = out_dense(j, k);
+                if (val != 0.0)
+                    out_sp.Set(tdof, active_cols[k], val);
+            }
+        }
+
+        for (int k = 0; k < num_cols; ++k)
+            csr_to_dense_col[active_cols[k]] = -1;
+    }
+}
+
+static HypreParMatrix *smpr_block_apply_mat(
+    const void *data,
+    const HypreParMatrix &in)
+{
+    SA_ASSERT(data);
+    const smpr_block_data_t *block_data =
+        static_cast<const smpr_block_data_t *>(data);
+
+    hypre_ParCSRMatrix *hin = in;
+    hypre_CSRMatrix *in_diag = hin->diag;
+    hypre_CSRMatrix *in_offd = hin->offd;
+
+    const int offd_num_cols = in_offd->num_cols;
+
+    SparseMatrix out_diag(in_diag->num_rows, in_diag->num_cols);
+    SparseMatrix out_offd(in_diag->num_rows, offd_num_cols);
+
+    smpr_block_make_sparse(block_data, in_diag, out_diag);
+    smpr_block_make_sparse(block_data, in_offd, out_offd);
+
+    out_diag.Finalize();
+    out_offd.Finalize();
+
+    int *col_map_offd = nullptr;
+    if (offd_num_cols > 0)
+    {
+        col_map_offd = new int[offd_num_cols];
+        memcpy(col_map_offd, hin->col_map_offd, offd_num_cols * sizeof(int));
+    }
+
+    HypreParMatrix *out = new HypreParMatrix(
+        in.GetComm(), in.GetGlobalNumRows(), in.GetGlobalNumCols(),
+        const_cast<int *>(in.GetRowStarts()),
+        const_cast<int *>(in.GetColStarts()),
+        out_diag.GetI(), out_diag.GetJ(), out_diag.GetData(),
+        out_offd.GetI(), out_offd.GetJ(), out_offd.GetData(),
+        offd_num_cols, col_map_offd);
+    out_diag.LoseData();
+    out_offd.LoseData();
+    mbox_make_owner_rowstarts_colstarts(*out);
+
+    return out;
+}
+
+static void smpr_block_apply_vec(
     const void *data,
     const Vector &res,
     Vector &dx)
@@ -680,7 +804,7 @@ smpr_block_data_t *smpr_copy_block_data(const smpr_block_data_t *src)
     return dst;
 }
 
-static void smpr_Dinv_apply(
+static void smpr_Dinv_apply_vec(
     const void *data,
     const Vector &res,
     Vector &dx)
@@ -695,11 +819,52 @@ static void smpr_Dinv_apply(
     dx *= -1.0;
 }
 
+static void smpr_Dinv_scale(
+    const double *dinv_neg_data,
+    hypre_CSRMatrix *csr)
+{
+    if (csr->num_cols == 0)
+        return;
+
+    SparseMatrix sp(csr->i, csr->j, csr->data,
+                    csr->num_rows, csr->num_cols,
+                    false, false, true);
+
+    for (int i = 0; i < csr->num_rows; ++i)
+    {
+        const double scale = -dinv_neg_data[i];
+        double *row_vals = sp.GetRowEntries(i);
+        const int row_nnz = sp.RowSize(i);
+        for (int j = 0; j < row_nnz; ++j)
+            row_vals[j] *= scale;
+    }
+}
+
+static HypreParMatrix *smpr_Dinv_apply_mat(
+    const void *data,
+    const HypreParMatrix &in)
+{
+    SA_ASSERT(data);
+    const HypreParVector *Dinv_neg = static_cast<const HypreParVector *>(data);
+    SA_ASSERT(Dinv_neg->Size() == in.Height());
+
+    HypreParMatrix *out = mbox_clone_parallel_matrix(
+        const_cast<HypreParMatrix *>(&in));
+    hypre_ParCSRMatrix *hout = *out;
+
+    const double *dinv_neg_data = Dinv_neg->GetData();
+    smpr_Dinv_scale(dinv_neg_data, hout->diag);
+    smpr_Dinv_scale(dinv_neg_data, hout->offd);
+
+    return out;
+}
+
 smpr_prec_t smpr_init_Dinv_prec(const HypreParVector *Dinv_neg)
 {
     smpr_prec_t prec;
     prec.data = const_cast<HypreParVector *>(Dinv_neg);
-    prec.apply = smpr_Dinv_apply;
+    prec.apply_vec = smpr_Dinv_apply_vec;
+    prec.apply_mat = smpr_Dinv_apply_mat;
 
     // Owned by poly_data->Dinv_neg
     prec.copy_data = NULL;
@@ -712,9 +877,8 @@ smpr_prec_t smpr_init_block_prec(smpr_block_data_t *block_data)
     SA_ASSERT(block_data);
     smpr_prec_t prec;
     prec.data = block_data;
-    prec.apply = smpr_block_apply;
-    prec.copy_data = nullptr;
-    prec.free_data = nullptr;
+    prec.apply_vec = smpr_block_apply_vec;
+    prec.apply_mat = smpr_block_apply_mat;
     return prec;
 }
 

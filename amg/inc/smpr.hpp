@@ -37,11 +37,13 @@
 #include <mfem.hpp>
 
 #include "common.hpp"
-#include "interp.hpp"
 #include "mbox.hpp"
 
 namespace saamge
 {
+
+struct interp_data_t;
+struct agg_partitioning_relations_t;
 
 /* Types */
 /*! \brief A function type for a smoother/preconditioner.
@@ -89,14 +91,19 @@ typedef enum {
 typedef void *(*smpr_copy_data_ft)(const void *data);
 typedef void (*smpr_free_data_ft)(void *data);
 
-typedef void (*smpr_prec_apply_ft)(
+typedef void (*smpr_prec_apply_vec_ft)(
     const void *data,
     const mfem::Vector &res,
     mfem::Vector &dx);
 
+typedef mfem::HypreParMatrix *(*smpr_prec_apply_mat_ft)(
+    const void *data,
+    const mfem::HypreParMatrix &in);
+
 typedef struct {
     void *data;
-    smpr_prec_apply_ft apply;
+    smpr_prec_apply_vec_ft apply_vec;
+    smpr_prec_apply_mat_ft apply_mat;
     smpr_copy_data_ft copy_data;
     smpr_free_data_ft free_data;
 } smpr_prec_t;
@@ -393,7 +400,7 @@ void smpr_compute_poly(mfem::HypreParMatrix& A, const mfem::Vector& b, mfem::Vec
                        const smpr_prec_t &prec)
 {
     SA_ASSERT(A.GetGlobalNumRows() == A.GetGlobalNumCols());
-    SA_ASSERT(prec.apply);
+    SA_ASSERT(prec.apply_vec);
     SA_ASSERT(degree >= 0);
 
     mfem::Vector res(b.Size());
@@ -404,7 +411,7 @@ void smpr_compute_poly(mfem::HypreParMatrix& A, const mfem::Vector& b, mfem::Vec
         A.Mult(x, res);
         subtract(b, res, res);
 
-        prec.apply(prec.data, res, dx);
+        prec.apply_vec(prec.data, res, dx);
         x.Add(mult, dx);
     }
 }

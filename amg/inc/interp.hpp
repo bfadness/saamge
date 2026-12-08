@@ -34,11 +34,13 @@
 #ifndef _INTERP_HPP
 #define _INTERP_HPP
 
-#include "common.hpp"
 #include <mfem.hpp>
+
+#include "aggregates.hpp"
+#include "common.hpp"
 #include "contrib.hpp"
 #include "mbox.hpp"
-#include "aggregates.hpp"
+#include "smpr.hpp"
 #include "spectral.hpp"
 
 namespace saamge
@@ -50,7 +52,7 @@ class ElementMatrixProvider;
 /* Types */
 /*! \brief Parameters and data for the interpolant.
 */
-typedef struct {
+typedef struct interp_data_t {
     int nparts; /*!< The number of AEs and big aggregates. */
     mfem::SparseMatrix **rhs_matrices_arr; /*!< See \b interp_sparse_tent_build. The
                                           B matrices in the eigenvalue problems
@@ -141,7 +143,7 @@ const double INTERP_LINEAR_TOLERANCE = 1.e-12;
 /* Functions */
 /*! \brief Smooths the tentative interpolant producing the final interpolant.
 
-    If S is \f$ -D^{-1}A \f$ and \f$ \tau_i, i = 0, \dots, \text{degree}-1 \f$
+    If S is \f$ D^{-1}A \f$ and \f$ \tau_i, i = 0, \dots, \text{degree}-1 \f$
     is the contents of \a roots, then this function returns
     \f$ \prod_i \left( I + \frac{1}{\tau_i}S \right) P \f$, where P is the
     tentative interpolant.
@@ -152,7 +154,7 @@ const double INTERP_LINEAR_TOLERANCE = 1.e-12;
                                      to be applied.
     \param A (IN) The global (among all processes) stiffness matrix.
     \param tent (IN) The tentative interpolant.
-    \param Dinv_neg (IN) A diagonal that is precisely \f$ -D^{-1} \f$.
+    \param prec (IN) \f$ D^{-1} \f$.
 
     \returns The final (actual) interpolant.
 
@@ -160,9 +162,9 @@ const double INTERP_LINEAR_TOLERANCE = 1.e-12;
     \warning Usually D is the weighted l1-smoother.
 */
 mfem::HypreParMatrix *interp_smooth(
-    int degree, double *roots, double drop_tol, int times_apply_smoother,
-    mfem::HypreParMatrix& A, mfem::HypreParMatrix& tent,
-    mfem::HypreParVector& Dinv_neg);
+    int degree, const double *roots, double drop_tol, int times_apply_smoother,
+    const mfem::HypreParMatrix& A, const mfem::HypreParMatrix& tent,
+    const smpr_prec_t &prec);
 
 /*! \brief Initializes interpolant data.
 
@@ -438,7 +440,7 @@ mfem::HypreParMatrix * interp_scaling_P_assemble(
     \param A (IN) The global (among all processes) stiffness matrix.
     \param interp_data (IN) Parameters and data for the interpolant.
     \param tent_interp (IN) The tentative interpolant.
-    \param Dinv_neg (IN) A diagonal that is precisely \f$ -D^{-1} \f$.
+    \param prec (IN) \f$ D^{-1} \f$.
 
     \returns The final smoothed prolongator.
 
@@ -447,19 +449,19 @@ mfem::HypreParMatrix * interp_scaling_P_assemble(
 */
 static inline
 mfem::HypreParMatrix *interp_smooth_interp(
-    mfem::HypreParMatrix& A, const interp_data_t& interp_data,
-    mfem::HypreParMatrix& tent_interp, mfem::HypreParVector& Dinv_neg);
+    const mfem::HypreParMatrix& A, const interp_data_t& interp_data,
+    const mfem::HypreParMatrix& tent_interp, const smpr_prec_t &prec);
 
 /* Inline Functions Definitions */
 static inline
 mfem::HypreParMatrix *interp_smooth_interp(
-    mfem::HypreParMatrix& A, const interp_data_t& interp_data,
-    mfem::HypreParMatrix& tent_interp, mfem::HypreParVector& Dinv_neg)
+    const mfem::HypreParMatrix& A, const interp_data_t& interp_data,
+    const mfem::HypreParMatrix& tent_interp, const smpr_prec_t &prec)
 {
     return interp_smooth(interp_data.interp_smoother_degree,
                          interp_data.interp_smoother_roots, interp_data.drop_tol,
                          interp_data.times_apply_smoother, A, tent_interp,
-                         Dinv_neg);
+                         prec);
 }
 
 } // namespace saamge

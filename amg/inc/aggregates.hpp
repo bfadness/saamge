@@ -117,7 +117,7 @@ typedef char agg_dof_status_t;
 
 /*! \brief Structure for partitioning parameters and relations.
 */
-typedef struct {
+typedef struct agg_partitioning_relations_t {
     int ND; /*!< The number of DoFs of the finite element space on the fine
                  level. */
     int nparts; /*!< The number of parts (AEs and big aggregates). */
