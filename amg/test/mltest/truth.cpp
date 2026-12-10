@@ -293,6 +293,10 @@ int main(int argc, char *argv[])
                    "Perturbs the matrix and reuses the spaces.");
     double kappa = 0.0;
     args.AddOption(&kappa, "-k", "--kappa", "Set the dG penalty parameter.");
+    bool block = false;
+    args.AddOption(&block, "-bp", "--block-prec",
+                   "-nbp", "--no-block-prec",
+                   "Use the block preconditioner inside of the polynomial smoother.");
 
     args.Parse();
     if (!args.Good())
@@ -498,6 +502,20 @@ int main(int argc, char *argv[])
     // argument 0 means fine level
     levels_level_t *level = levels_list_get_level(ml_data->levels_list, 0);
 
+    smpr_block_data_t *block_data = nullptr;
+    if (block)
+    {
+        block_data = smpr_init_block_data(*A, *agg_part_rels);
+        smpr_prec_t block_prec = smpr_init_block_prec(block_data);
+        smpr_set_poly_prec(level->tg_data->poly_data, block_prec);
+
+        // We need to repeat the following steps,
+        // which happened inside of ml_produce_data
+        // before poly_prec was set to block_prec
+        tg_smooth_interp(*A, *level->tg_data);
+        tg_update_coarse_operator(*A, level->tg_data, true, coarse_direct);
+    }
+
     // reset the values in X
     x.Randomize(seed);
     x.GetTrueDofs(*X);
@@ -546,6 +564,7 @@ int main(int argc, char *argv[])
 
     delete amge;
     ml_free_data(ml_data);
+    smpr_free_block_data(block_data);
     agg_free_partitioning(agg_part_rels);
     delete []nparts_arr;
 

@@ -45,42 +45,6 @@ namespace saamge
 {
 using namespace mfem;
 
-/* Static Functions */
-
-/*! \brief Generates data used for interpolant smoothing.
-
-    Computes \f$ -D^{-1}A \f$, where D is a diagonal s.p.d. matrix s.t.
-    \f$ \| I - D^{-1}A \|_A \leq 1 \f$.
-
-    \param A (IN) The global (among all processes) stiffness matrix.
-    \param Dinv_neg (IN) A diagonal that is precisely \f$ -D^{-1} \f$.
-
-    \returns The result is \f$ -D^{-1}A \f$ to be used for producing the final
-             (actual) interpolant.
-
-    \warning The returned matrix must be freed by the caller.
-    \warning Usually D is the weighted l1-smoother.
-*/
-static inline
-HypreParMatrix *interp_simple_smoother(HypreParMatrix& A,
-                                       HypreParVector& Dinv_neg)
-{
-    SA_ASSERT(A.GetGlobalNumRows() == A.GetGlobalNumCols());
-
-#if (SA_IS_DEBUG_LEVEL(3))
-    for (int i=0; i < Dinv_neg.Size(); ++i)
-        SA_ASSERT(Dinv_neg(i) < 0.);
-#endif
-
-    HypreParMatrix *Dinv_neg_mat = mbox_create_diag_parallel_matrix(Dinv_neg);
-    SA_ASSERT(A.GetGlobalNumRows() == Dinv_neg_mat->GetGlobalNumCols());
-    HypreParMatrix *smoother = ParMult(Dinv_neg_mat, &A);
-    mbox_make_owner_rowstarts_colstarts(*smoother);
-    delete Dinv_neg_mat;
-
-    return smoother;
-}
-
 /* Functions */
 
 void AltThresholdLocal(int m, double threshold,
@@ -170,49 +134,52 @@ HypreParMatrix * AltThreshold(HypreParMatrix& mat, double val)
 }
 
 HypreParMatrix *interp_smooth(
-    int degree, double *roots, double drop_tol,
-    int times_apply_smoother, HypreParMatrix& A,
-    HypreParMatrix& tent, HypreParVector& Dinv_neg)
+    int degree, const double *roots, double drop_tol,
+    int times_apply_smoother, const HypreParMatrix &A,
+    const HypreParMatrix &tent, const smpr_prec_t &prec)
 {
-    HypreParMatrix *smoother_matr = interp_simple_smoother(A, Dinv_neg);
-    HypreParMatrix *interp, *iter_matr, *new_interp;
-
     SA_ASSERT(0 <= degree);
     SA_ASSERT(roots || 0 == degree);
-    SA_ASSERT(smoother_matr->GetGlobalNumRows() ==
-              smoother_matr->GetGlobalNumCols());
-    SA_ASSERT(smoother_matr->GetGlobalNumCols() == tent.GetGlobalNumRows());
+    SA_ASSERT(prec.apply_mat);
+    SA_ASSERT(A.GetGlobalNumRows() == A.GetGlobalNumCols());
+    SA_ASSERT(A.GetGlobalNumCols() == tent.GetGlobalNumRows());
+
+    HypreParMatrix *interp = mbox_clone_parallel_matrix(
+        const_cast<HypreParMatrix *>(&tent));
+    if (degree == 0 || times_apply_smoother == 0)
+        return interp;
 
     SA_RPRINTF_L(0, 4, "%s", "Smoothing tentative prolongator...\n");
     if (SA_IS_OUTPUT_LEVEL(5))
     {
         PROC_STR_STREAM << "Interp roots: ";
-        for (int k=0; k < degree; ++k)
+        for (int k = 0; k < degree; ++k)
             PROC_STR_STREAM << roots[k] << " ";
         PROC_STR_STREAM << "\n";
         SA_RPRINTF(0, "%s", PROC_STR_STREAM.str().c_str());
         PROC_CLEAR_STR_STREAM;
     }
 
-    interp = mbox_clone_parallel_matrix(&tent);
-    for (int k=0; k < degree; ++k)
+    HypreParMatrix *prod, *update, *new_interp;
+    for (int k = 0; k < degree; ++k)
     {
-        iter_matr = mbox_scale_clone_parallel_matrix(*smoother_matr,
-                                                     1./roots[k]);
-        mbox_add_diag_parallel_matrix(*iter_matr, 1.);
-
         SA_ASSERT(0 <= times_apply_smoother);
-        for (int i=0; i < times_apply_smoother; ++i)
+        for (int i = 0; i < times_apply_smoother; ++i)
         {
-            new_interp = ParMult(iter_matr, interp);
+            prod = ParMult(&A, interp);
+            update = prec.apply_mat(prec.data, *prod);
+            delete prod;
+
+            mbox_scale_parallel_matrix(*update, -1.0 / roots[k]);
+            new_interp = ParAdd(interp, update);
             mbox_make_owner_rowstarts_colstarts(*new_interp);
+
+            delete update;
             delete interp;
             interp = new_interp;
         }
-        delete iter_matr;
     }
 
-    delete smoother_matr;
 
     // something is going wrong here in parallel with drop_tol > 0.0
 

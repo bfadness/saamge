@@ -34,13 +34,16 @@
 #ifndef _SMPR_HPP
 #define _SMPR_HPP
 
-#include "common.hpp"
 #include <mfem.hpp>
+
+#include "common.hpp"
 #include "mbox.hpp"
-#include "interp.hpp"
 
 namespace saamge
 {
+
+struct interp_data_t;
+struct agg_partitioning_relations_t;
 
 /* Types */
 /*! \brief A function type for a smoother/preconditioner.
@@ -85,6 +88,26 @@ typedef enum {
     SMPR_POLY_MAX /*!< Sentinel. */
 } smpr_poly_t;
 
+typedef void *(*smpr_copy_data_ft)(const void *data);
+typedef void (*smpr_free_data_ft)(void *data);
+
+typedef void (*smpr_prec_apply_vec_ft)(
+    const void *data,
+    const mfem::Vector &res,
+    mfem::Vector &dx);
+
+typedef mfem::HypreParMatrix *(*smpr_prec_apply_mat_ft)(
+    const void *data,
+    const mfem::HypreParMatrix &in);
+
+typedef struct {
+    void *data;
+    smpr_prec_apply_vec_ft apply_vec;
+    smpr_prec_apply_mat_ft apply_mat;
+    smpr_copy_data_ft copy_data;
+    smpr_free_data_ft free_data;
+} smpr_prec_t;
+
 /*! \brief The data for the polynomial smoother.
 */
 typedef struct {
@@ -106,6 +129,7 @@ typedef struct {
                                needed) */
     double param; /*!< A real (double) parameter (polynomial smoother
                        specific) */
+    smpr_prec_t prec;
     mfem::HypreParMatrix *S; /*!< A Schur complement. Not owned by this structure. */
     mfem::HypreParMatrix *cDof_TruecDof; /*!< Relations associated with the Schur complement. Not owned by this structure. */
     mfem::HypreParMatrix *TruecDof_cDof; /*!< Relations associated with the Schur complement. Not owned by this structure. */
@@ -113,6 +137,13 @@ typedef struct {
     agg_partitioning_relations_t *agg_part_rels; /*!< Associated with the Schur complement. Not owned by this structure. */
     smpr_ft schur_smoother; /*!< Smoother for the Schur complement. */
 } smpr_poly_data_t;
+
+typedef struct {
+    int num_blocks;
+    int num_sweeps;
+    mfem::Table block_tdofs;
+    mfem::Array<mfem::DenseMatrixInverse *> block_solvers;
+} smpr_block_data_t;
 
 /**
    @brief Puts smpr_ft in an MFEM style.
@@ -304,6 +335,26 @@ void smpr_free_poly_data(smpr_poly_data_t *data);
 */
 smpr_poly_data_t *smpr_copy_poly_data(const smpr_poly_data_t *src);
 
+smpr_block_data_t *smpr_init_block_data(
+    const mfem::HypreParMatrix &A,
+    const agg_partitioning_relations_t &agg_part_rels,
+    int num_sweeps = 1);
+
+void smpr_block_apply(
+    const void *data,
+    const mfem::Vector &res,
+    mfem::Vector &dx);
+
+void smpr_free_block_data(void *data);
+smpr_block_data_t *smpr_copy_block_data(const smpr_block_data_t *src);
+
+smpr_prec_t smpr_init_Dinv_prec(const mfem::HypreParVector *Dinv_neg);
+smpr_prec_t smpr_init_block_prec(smpr_block_data_t *block_data);
+void smpr_set_poly_prec(smpr_poly_data_t *poly_data, smpr_prec_t prec);
+
+void smpr_free_prec(smpr_prec_t *prec);
+smpr_prec_t smpr_copy_prec(const smpr_prec_t *src);
+
 /* Inline Functions */
 /*! \brief Returns a pointer to Dinv_neg.
 
@@ -329,14 +380,12 @@ mfem::HypreParVector *smpr_get_Dinv_neg(const smpr_poly_data_t *poly_data);
     \param x (IN/OUT) \f$\mathbf{x} += M^{-1}(\mathbf{b} - A\mathbf{x})\f$.
     \param degree (IN) The degree of the polynomial.
     \param roots (IN) The roots of the polynomial.
-    \param Dinv_neg (IN) \f$-D^{-1}\f$.
-
-    \warning Works only with "diagonal" \a Dinv_neg.
+    \param prec (IN) \f$D^{-1}\f$.
 */
 static inline
 void smpr_compute_poly(mfem::HypreParMatrix& A, const mfem::Vector& b, mfem::Vector& x,
                        int degree, const double *roots,
-                       mfem::HypreParVector *Dinv_neg);
+                       const smpr_prec_t &prec);
 
 /* Inline Functions Definitions */
 static inline
@@ -348,22 +397,22 @@ mfem::HypreParVector *smpr_get_Dinv_neg(const smpr_poly_data_t *poly_data)
 static inline
 void smpr_compute_poly(mfem::HypreParMatrix& A, const mfem::Vector& b, mfem::Vector& x,
                        int degree, const double *roots,
-                       mfem::HypreParVector *Dinv_neg)
+                       const smpr_prec_t &prec)
 {
     SA_ASSERT(A.GetGlobalNumRows() == A.GetGlobalNumCols());
-    SA_ASSERT(A.GetGlobalNumRows() == mbox_parallel_vector_size(*Dinv_neg));
+    SA_ASSERT(prec.apply_vec);
     SA_ASSERT(degree >= 0);
 
-    mfem::Vector tmp(b.Size());
-    mfem::Vector tmp1(b.Size());
-    for (int i=0; i < degree; ++i)
+    mfem::Vector res(b.Size());
+    mfem::Vector dx(x.Size());
+    for (int i = 0; i < degree; ++i)
     {
         const double mult = 1. / roots[i];
-        tmp.Set(-1., b);
-        A.Mult(x, tmp1);
-        tmp += tmp1;
-        mbox_entry_mult_vector(tmp, *Dinv_neg);
-        x.Add(mult, tmp);
+        A.Mult(x, res);
+        subtract(b, res, res);
+
+        prec.apply_vec(prec.data, res, dx);
+        x.Add(mult, dx);
     }
 }
 
