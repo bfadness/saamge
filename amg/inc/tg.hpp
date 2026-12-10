@@ -686,7 +686,7 @@ void tg_smooth_interp(mfem::HypreParMatrix& A, tg_data_t& tg_data)
     tg_data.interp = interp =
         tg_data.smooth_interp ?
             interp_smooth_interp(A, *tg_data.interp_data, *tg_data.tent_interp,
-                                 *smpr_get_Dinv_neg(tg_data.poly_data))
+                                 tg_data.poly_data->prec)
                               :
             mbox_clone_parallel_matrix(tg_data.tent_interp);
     tg_data.restr = interp->Transpose();
