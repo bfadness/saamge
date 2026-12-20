@@ -602,12 +602,17 @@ smpr_block_data_t *smpr_init_block_data(
         block_ptr[i + 1] += block_ptr[i];
     data->block_tdofs.SetIJ(block_ptr, block_tdof_map, num_blocks);
 
-    data->inv_sqrt_mult = 1.0;
+    int local_max_mult = 1;
     for (int i = 0; i < num_tdofs; ++i)
     {
-        if (mult[i] > 1)
-            data->inv_sqrt_mult(i) = 1.0 / sqrt((double)mult[i]);
+        if (mult[i] > local_max_mult)
+            local_max_mult = mult[i];
     }
+
+    int global_max_mult = local_max_mult;
+    MPI_Allreduce(&local_max_mult, &global_max_mult, 1, MPI_INT, MPI_MAX, A.GetComm());
+
+    data->inv_sqrt_mult = 1.0 / sqrt((double)global_max_mult);
 
     DenseMatrix block_mat;
     for (int i = 0; i < num_blocks; ++i)
