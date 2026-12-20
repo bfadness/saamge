@@ -590,9 +590,21 @@ smpr_block_data_t *smpr_init_block_data(
     data->block_tdofs.ShiftUpI();
     data->block_tdofs.Finalize();
 
-    HypreParVector *Dinv_neg = mbox_build_Dinv_neg_parallel_matrix(
-        const_cast<HypreParMatrix&>(A));
-    const double *dinv_neg_data = Dinv_neg->GetData();
+    for (int i = 0; i < num_blocks; ++i)
+        block_ptr[i + 1] += block_ptr[i];
+    data->block_tdofs.SetIJ(block_ptr, block_tdof_map, num_blocks);
+
+    int local_max_mult = 1;
+    for (int i = 0; i < num_tdofs; ++i)
+    {
+        if (mult_arr[i] > local_max_mult)
+            local_max_mult = mult_arr[i];
+    }
+
+    int global_max_mult = local_max_mult;
+    MPI_Allreduce(&local_max_mult, &global_max_mult, 1, MPI_INT, MPI_MAX, A.GetComm());
+
+    data->inv_sqrt_mult = 1.0 / sqrt((double)global_max_mult);
 
     DenseMatrix block_mat;
     for (int i = 0; i < num_blocks; ++i)
