@@ -485,6 +485,14 @@ smpr_poly_data_t *smpr_copy_poly_data(const smpr_poly_data_t *src)
     return dst;
 }
 
+// Forward declaration
+static double smpr_lanczos_lambda_max(
+    HypreParMatrix &A,
+    smpr_block_data_t *data,
+    int max_iters = 40,
+    double rel_tol = 0.02,
+    int check_start = 5);
+
 smpr_block_data_t *smpr_init_block_data(
     const HypreParMatrix &A,
     const agg_partitioning_relations_t &agg_part_rels,
@@ -612,8 +620,6 @@ smpr_block_data_t *smpr_init_block_data(
     int global_max_mult = local_max_mult;
     MPI_Allreduce(&local_max_mult, &global_max_mult, 1, MPI_INT, MPI_MAX, A.GetComm());
 
-    data->inv_sqrt_mult = 1.0 / sqrt((double)global_max_mult);
-
     DenseMatrix block_mat;
     for (int i = 0; i < num_blocks; ++i)
     {
@@ -624,6 +630,11 @@ smpr_block_data_t *smpr_init_block_data(
         data->block_solvers[i] = new DenseMatrixInverse(block_mat);
     }
 
+    data->inv_sqrt_mult = 1.0;
+    const double c = smpr_lanczos_lambda_max(const_cast<HypreParMatrix &>(A), data);
+    data->inv_sqrt_mult = 1.0 / sqrt(c);
+
+    SA_RPRINTF(0, "global_max_mult = %d\n", global_max_mult);
     return data;
 }
 
@@ -674,6 +685,107 @@ void smpr_additive_block(
         for (int j = 0; j < num_tdofs; ++j)
             x_data[j] += weights[j] * dx_data[j];
     }
+}
+
+static double smpr_lanczos_lambda_max(
+    HypreParMatrix &A,
+    smpr_block_data_t *data,
+    int max_iters,
+    double rel_tol,
+    int check_start)
+{
+    HypreParVector p_prev(A), p(A), Ap(A), w(A), r(A), Ar(A);
+    p_prev = 0.0;
+
+    // Random initial vector, normalized in the A-norm: ||p_1||_A = sqrt((p_1, A p_1))
+    p.Randomize(12345);
+    A.Mult(p, Ap);
+    double p_norm_A = std::sqrt(std::max(0.0, InnerProduct(p, Ap)));
+    if (p_norm_A == 0.0)
+        return 1.0;
+
+    p /= p_norm_A;
+    Ap /= p_norm_A;
+
+    std::vector<double> alpha;
+    std::vector<double> beta;
+    alpha.reserve(max_iters);
+    beta.reserve(max_iters);
+
+    double beta_prev = 0.0;
+    double lambda_bound = 1.0;
+
+    const int saved_sweeps = data->num_sweeps;
+    data->num_sweeps = 1;
+
+    for (int i = 0; i < max_iters; ++i)
+    {
+        // w = M^{-1} (A p_i)
+        w = 0.0;
+        smpr_additive_block(A, Ap, w, data);
+
+        // alpha_i = (p_i, M^{-1} A p_i)_A = (A p_i, w)
+        const double alpha_i = InnerProduct(Ap, w);
+        alpha.push_back(alpha_i);
+
+        // r = w - alpha_i * p_i - beta_{i-1} * p_{i-1}
+        r = w;
+        r.Add(-alpha_i, p);
+        if (i > 0)
+            r.Add(-beta_prev, p_prev);
+
+        // beta_i = ||r||_A = sqrt((r, A r))
+        A.Mult(r, Ar);
+        const double beta_i = std::sqrt(std::max(0.0, InnerProduct(r, Ar)));
+
+        const int k = i + 1;
+        const bool breakdown = (beta_i < 1e-14);
+        const bool check_now = breakdown || (k >= check_start) || (k == max_iters);
+
+        if (check_now)
+        {
+            // Assemble k x k symmetric tridiagonal matrix T_k
+            DenseMatrix T(k, k);
+            T = 0.0;
+            for (int j = 0; j < k; ++j)
+            {
+                T(j, j) = alpha[j];
+                if (j + 1 < k)
+                {
+                    T(j, j + 1) = beta[j];
+                    T(j + 1, j) = beta[j];
+                }
+            }
+
+            Vector evals;
+            DenseMatrix evecs;
+            T.Eigensystem(evals, evecs); // uses dsyev; eigenvalues in ascending order
+
+            const double theta_k = evals(k - 1);
+            const double y_last = evecs(k - 1, k - 1); // last component of largest eigenvector
+            const double err_k = beta_i * std::abs(y_last);
+
+            lambda_bound = theta_k + err_k;
+
+            if (breakdown || (theta_k > 0.0 && err_k / theta_k < rel_tol))
+            {
+                SA_RPRINTF(0, "lanczos: k = %d, theta = %.6g, err = %.6g, c = %.6g\n",
+                          k, theta_k, err_k, lambda_bound);
+                break;
+            }
+        }
+
+        if (i + 1 < max_iters)
+        {
+            beta.push_back(beta_i);
+            p_prev = p;
+            p.Set(1.0 / beta_i, r);
+            Ap.Set(1.0 / beta_i, Ar);
+            beta_prev = beta_i;
+        }
+    }
+    data->num_sweeps = saved_sweeps;
+    return lambda_bound;
 }
 
 void smpr_free_block_data(void *data)
