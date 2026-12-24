@@ -88,7 +88,7 @@ CorrectNullspace::CorrectNullspace(
         smpr_poly_data_t* sd = (smpr_poly_data_t*) smoother_data;
         SA_ASSERT(sd->Dinv_neg);
         HypreParMatrix * smoothed_interp = interp_smooth(
-            degree, roots, 0.0, 1, A, *interp, *sd->Dinv_neg);
+            degree, roots, 0.0, 1, A, *interp, sd->prec);
         delete[] roots;
         delete interp;
         interp = smoothed_interp;
