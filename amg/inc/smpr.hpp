@@ -338,6 +338,7 @@ smpr_poly_data_t *smpr_copy_poly_data(const smpr_poly_data_t *src);
 smpr_block_data_t *smpr_init_block_data(
     const mfem::HypreParMatrix &A,
     const agg_partitioning_relations_t &agg_part_rels,
+    bool do_aggregates = false,
     int num_sweeps = 1);
 
 void smpr_block_apply(

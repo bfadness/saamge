@@ -522,6 +522,7 @@ smpr_poly_data_t *smpr_copy_poly_data(const smpr_poly_data_t *src)
 smpr_block_data_t *smpr_init_block_data(
     const HypreParMatrix &A,
     const agg_partitioning_relations_t &agg_part_rels,
+    bool do_aggregates,
     int num_sweeps)
 {
     SA_ASSERT(agg_part_rels.AE_to_dof);
@@ -545,30 +546,49 @@ smpr_block_data_t *smpr_init_block_data(
     const HYPRE_Int num_rows = hypre_CSRMatrixNumRows(dof_owned_tdof);
     SA_ASSERT(agg_part_rels.AE_to_dof->Width() == num_rows);
 
-    // Assign ownership to agglomerate interface tdofs
-    // Prevent empty blocks with block counts
+
     Array<int> tdof_owner_marker(num_tdofs);
     tdof_owner_marker = -1;
-    Array<int> block_counts(num_blocks);
-    block_counts = 0;
 
-    for (int i = 0; i < num_blocks; ++i)
+    if (do_aggregates)
     {
-        const int *dofs = agg_part_rels.AE_to_dof->GetRow(i);
-        const int ndofs = agg_part_rels.AE_to_dof->RowSize(i);
-        for (int j = 0; j < ndofs; ++j)
+        SA_ASSERT(agg_part_rels.mises != nullptr);
+        SA_ASSERT(agg_part_rels.num_mises == num_blocks);
+        for (int dof = 0; dof < num_rows; ++dof)
         {
-            const int dof = dofs[j];
-            for (HYPRE_Int k = row_ptr[dof]; k < row_ptr[dof + 1]; ++k)
+            const int agg = agg_part_rels.mises[dof];
+            if (agg > 0)
             {
-                const int tdof = cols[k];
-                const int prev = tdof_owner_marker[tdof];
-                if (prev == -1 || block_counts[i] < block_counts[prev])
+                for (HYPRE_Int k = row_ptr[dof]; k < row_ptr[dof + 1]; ++k)
+                    tdof_owner_marker[cols[k]] = agg;
+            }
+        }
+    }
+    else
+    {
+        // Assign ownership to agglomerate interface tdofs
+        // Prevent empty blocks with block counts
+        Array<int> block_counts(num_blocks);
+        block_counts = 0;
+
+        for (int i = 0; i < num_blocks; ++i)
+        {
+            const int *dofs = agg_part_rels.AE_to_dof->GetRow(i);
+            const int ndofs = agg_part_rels.AE_to_dof->RowSize(i);
+            for (int j = 0; j < ndofs; ++j)
+            {
+                const int dof = dofs[j];
+                for (HYPRE_Int k = row_ptr[dof]; k < row_ptr[dof + 1]; ++k)
                 {
-                    if (prev != -1)
-                        block_counts[prev]--;
-                    tdof_owner_marker[tdof] = i;
-                    block_counts[i]++;
+                    const int tdof = cols[k];
+                    const int prev = tdof_owner_marker[tdof];
+                    if (prev == -1 || block_counts[i] < block_counts[prev])
+                    {
+                        if (prev != -1)
+                            block_counts[prev]--;
+                        tdof_owner_marker[tdof] = i;
+                        block_counts[i]++;
+                    }
                 }
             }
         }
