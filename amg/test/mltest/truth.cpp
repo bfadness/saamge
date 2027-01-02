@@ -7,6 +7,7 @@
 #include <random>    // std::mt19937
 
 #include "saamge.hpp"
+#include "jump.hpp"
 
 using namespace mfem;
 using namespace saamge;
@@ -298,8 +299,6 @@ int main(int argc, char *argv[])
     args.AddOption(&adapt, "-ad", "--adapt",
                    "-nad", "--no-adapt",
                    "Perturbs the matrix and reuses the spaces.");
-    double kappa = 0.0;
-    args.AddOption(&kappa, "-k", "--kappa", "Set dG penalty parameter.");
 
     args.Parse();
     if (!args.Good())
@@ -362,7 +361,7 @@ int main(int argc, char *argv[])
     for (int i=0; i<times_refine; ++i)
         pmesh.UniformRefinement();
 
-    L2_FECollection fec(order, dim);
+    CrouzeixRaviartFECollection fec;
     ParFiniteElementSpace fes(&pmesh, &fec, dim, Ordering::byVDIM);
 
     const int pNV = pmesh.GetNV();
@@ -402,29 +401,23 @@ int main(int argc, char *argv[])
     ParGridFunction x(&fes);
     x = 0.0;
 
-    const double alpha = -1.0;
-    if (!kappa)
-        kappa = (order + 1) * (order + dim);
     VectorFunctionCoefficient rhs(dim, rhs_func);
     ParLinearForm b(&fes);
     b.AddDomainIntegrator(new VectorDomainLFIntegrator(rhs));
     VectorFunctionCoefficient sol(dim, sol_func);
-    b.AddBdrFaceIntegrator(
-        new DGElasticityDirichletLFIntegrator(
-            sol, conduct, conduct, alpha, kappa), ess_bdr);
     b.Assemble();
 
+    const double gamma_1 = 1.0;
+    const double gamma_mu = 2.0 * gamma_1;
+
     ParBilinearForm a(&fes);
-    // a.AddDomainIntegrator(new ElasticityIntegrator(conduct, q_lambda, q_mu));
     a.AddDomainIntegrator(new ElasticityIntegrator(conduct, conduct));
-    a.AddInteriorFaceIntegrator(
-        new DGElasticityIntegrator(conduct, conduct, alpha, kappa));
-    a.AddBdrFaceIntegrator(
-        new DGElasticityIntegrator(conduct, conduct, alpha, kappa), ess_bdr);
+    a.AddInteriorFaceIntegrator(new JumpIntegrator(conduct, gamma_mu));
+    a.AddBdrFaceIntegrator(new JumpIntegrator(conduct, gamma_mu), ess_bdr);
     a.Assemble();
 
-    // const bool keep_diag = true;
-    // a.EliminateEssentialBC(ess_bdr, x, b, keep_diag);
+    const bool keep_diag = true;
+    a.EliminateEssentialBC(ess_bdr, x, b, keep_diag);
     a.Finalize();
 
     std::unique_ptr<HypreParVector> X(x.GetTrueDofs());
@@ -436,8 +429,8 @@ int main(int argc, char *argv[])
     amg.SetPrintLevel(0);
 
     // use the same tolerance for all conjugate gradient runs
-    const double rel_tol = 1e-12;
-    const double max_iter = 1000;
+    const double rel_tol = 1e-6;
+    const double max_iter = 300;
 
     CGSolver pcg(active_comm);
     pcg.SetPreconditioner(amg);
